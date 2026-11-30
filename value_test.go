@@ -954,9 +954,11 @@ func TestValueGCRewriteSkipsLSMGetOnlyForExpiredEntriesInMixedVlogFile(t *testin
 	kv.vlog.filesLock.RUnlock()
 
 	// Live entries require exactly one LSM lookup during rewrite (the Phase 1
-	// liveness scan). The GC write-back race is guarded by clamping compaction's
-	// discard threshold during the rewrite (see subcompact), not by a second
-	// re-read, so no extra gets are incurred. Expired entries still require none.
+	// liveness scan, which looks up the newest version and needs no second lookup
+	// when that is the entry's own). writeToLSM's re-check of each write-back only
+	// looks in the memtables unless a memtable was flushed since the scan
+	// (recheckGCWriteBack), so no extra gets are incurred. Expired entries still
+	// require none.
 	clearAllMetrics()
 	require.NoError(t, kv.vlog.rewrite(lf))
 

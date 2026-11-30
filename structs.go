@@ -138,6 +138,12 @@ type Entry struct {
 	// Fields maintained internally.
 	hlen         int // Length of the header.
 	valThreshold int64
+
+	// gcCheck is set only on the entries value-log GC writes back
+	// (valueLog.rewrite). DB.writeToLSM re-checks such an entry against the
+	// LSM tree, atomically with respect to every other write, before
+	// inserting it. See DB.recheckGCWriteBack.
+	gcCheck *gcWriteBackCheck
 }
 
 func (e *Entry) isZero() bool {

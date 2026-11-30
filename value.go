@@ -159,6 +159,113 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	return e, nil
 }
 
+// gcWriteBackCheck is what valueLog.rewrite saw when it decided to write an
+// entry back, for DB.recheckGCWriteBack.
+type gcWriteBackCheck struct {
+	// flushGen is db.memFlushGen, loaded before the lookups that found newest.
+	flushGen uint64
+	// newest is the key's newest version then (Version set, Value owned).
+	newest y.ValueStruct
+}
+
+// gcWriteBackVerdict decides what to do with a value log GC write-back of
+// version `version` of a key whose newest version in the LSM tree is newest.
+//
+// A write-back re-inserts an old version at the top of the LSM tree. That is
+// the one way Badger puts a version above a newer version of the same key, and
+// if the newer version is a tombstone (or an expired entry), a compaction that
+// later purges it leaves nothing above the write-back: the deleted key is back
+// (#2286). So:
+//
+//   - No newer version: write it back. A delete that arrives later is an
+//     ordinary write after this one.
+//   - A newer tombstone or expired version at or below discardAtOrBelow: no
+//     reader can see beneath it, and compaction will drop this version
+//     anyway, so don't write it back (keep is false).
+//   - A newer tombstone or expired version that a reader may still look
+//     beneath (it is above discardAtOrBelow), or a newer version with a TTL
+//     that will expire later: write it back together with a copy of that
+//     newer version (shadow). The two are put into the same memtable, so they
+//     stay in the same table through every later compaction; whatever happens
+//     to the original newer version, the copy keeps shadowing the write-back.
+//   - A newer live version without a TTL: write it back. It only becomes
+//     invisible by a still newer write, which arrives after this one.
+func (db *DB) gcWriteBackVerdict(version uint64, newest y.ValueStruct) (
+	keep bool, shadow *y.ValueStruct) {
+	if newest.Version <= version {
+		return true, nil
+	}
+	dead := isDeletedOrExpired(newest.Meta, newest.ExpiresAt)
+	if dead && newest.Version <= db.orc.discardAtOrBelow() {
+		return false, nil
+	}
+	if dead || newest.ExpiresAt != 0 {
+		s := newest
+		s.Meta &^= bitTxn | bitFinTxn
+		return true, &s
+	}
+	return true, nil
+}
+
+// recheckGCWriteBack re-applies valueLog.rewrite's decision to write e back,
+// from writeToLSM. Writes are applied one at a time by the write goroutine, so
+// nothing can be written between this check and e's insertion: a delete either
+// is already visible here or is applied after e, like any later write.
+//
+// A delete committed after rewrite looked at the key is applied to a memtable,
+// and it can't be compacted (or purged, along with the version being written
+// back) before that memtable has been flushed. Flushing bumps memFlushGen. So
+// when memFlushGen hasn't changed since rewrite's lookups, it is enough to look
+// for a newer version in the memtables. When it has, look the key up again in
+// full, and check that the version being written back is still in the LSM tree:
+// a tombstone can't have been purged without it.
+//
+// The newest version is looked up before the version itself, both here and in
+// rewrite. A compaction that purges a tombstone drops the versions beneath it
+// in the same step, so a lookup that already misses the tombstone can't find
+// the version either.
+func (db *DB) recheckGCWriteBack(e *Entry) (keep bool, shadow *y.ValueStruct, err error) {
+	c := e.gcCheck
+	version := y.ParseTs(e.Key)
+	newestKey := y.KeyWithTs(y.ParseKey(e.Key), math.MaxUint64)
+	newest := c.newest
+	if db.memFlushGen.Load() == c.flushGen {
+		tables, decr := db.getMemTables()
+		for _, mt := range tables {
+			vs := mt.sl.Get(newestKey)
+			if (vs.Meta != 0 || vs.Value != nil) && vs.Version > newest.Version {
+				newest = vs
+				newest.Value = y.SafeCopy(nil, vs.Value)
+			}
+		}
+		decr()
+	} else {
+		var vs y.ValueStruct
+		if newest, vs, err = db.getNewestAndVersion(e.Key); err != nil {
+			return false, nil, err
+		}
+		if discardEntry(*e, vs, db) {
+			return false, nil, nil
+		}
+	}
+	keep, shadow = db.gcWriteBackVerdict(version, newest)
+	return keep, shadow, nil
+}
+
+// getNewestAndVersion looks up key's newest version, then the version in key
+// itself (what db.get(key) returns), in that order; recheckGCWriteBack says
+// why. When there is no newer version, the first lookup is also the second.
+func (db *DB) getNewestAndVersion(key []byte) (newest, vs y.ValueStruct, err error) {
+	newest, err = db.get(y.KeyWithTs(y.ParseKey(key), math.MaxUint64))
+	// A memtable's value is in its arena; keep newest independent of it.
+	newest.Value = y.SafeCopy(nil, newest.Value)
+	if err != nil || newest.Version <= y.ParseTs(key) {
+		return newest, newest, err
+	}
+	vs, err = db.get(key)
+	return newest, vs, err
+}
+
 func (vlog *valueLog) rewrite(f *logFile) error {
 	vlog.filesLock.RLock()
 	for _, fid := range vlog.filesToBeDeleted {
@@ -205,11 +312,21 @@ func (vlog *valueLog) rewrite(f *logFile) error {
 			return nil
 		}
 
-		vs, err := vlog.db.get(e.Key)
+		// Load the flush generation before any lookup, then look up the key's
+		// newest version before this entry's own version; recheckGCWriteBack
+		// explains both orders.
+		flushGen := vlog.db.memFlushGen.Load()
+		newest, vs, err := vlog.db.getNewestAndVersion(e.Key)
 		if err != nil {
 			return err
 		}
 		if discardEntry(e, vs, vlog.db) {
+			return nil
+		}
+		// A newer tombstone that no reader can look beneath any more: compaction
+		// will drop this version, so there is nothing to keep. Writing it back
+		// would only put a dead version on top of the LSM tree (#2286).
+		if keep, _ := vlog.db.gcWriteBackVerdict(y.ParseTs(e.Key), newest); !keep {
 			return nil
 		}
 
@@ -244,6 +361,7 @@ func (vlog *valueLog) rewrite(f *logFile) error {
 			ne.ExpiresAt = e.ExpiresAt
 			ne.Key = append([]byte{}, e.Key...)
 			ne.Value = append([]byte{}, e.Value...)
+			ne.gcCheck = &gcWriteBackCheck{flushGen: flushGen, newest: newest}
 			es := ne.estimateSizeAndSetThreshold(vlog.db.valueThreshold())
 			// Consider size of value as well while considering the total size
 			// of the batch. There have been reports of high memory usage in

@@ -125,6 +125,13 @@ type DB struct {
 	gcActive    atomic.Bool
 	gcDiscardTs atomic.Uint64
 
+	// memFlushGen is bumped whenever a memtable starts being flushed or memtables
+	// are dropped, i.e. before anything written to a memtable can leave the set
+	// getMemTables returns. If it has not changed since a reader loaded it, every
+	// entry applied after that load is still in a memtable. writeToLSM relies on
+	// this to re-check a vlog GC write-back cheaply (see recheckGCWriteBack).
+	memFlushGen atomic.Uint64
+
 	orc              *oracle
 	bannedNamespaces *lockedKeys
 	threshold        *vlogThreshold
@@ -831,6 +838,30 @@ func (db *DB) writeToLSM(b *request) error {
 
 	for i, entry := range b.Entries {
 		var err error
+		if entry.gcCheck != nil {
+			// A write-back may come with a shadow its request's size didn't count,
+			// and the two must go into the same memtable. Make room for both here:
+			// it leaves the arena's headroom (about 2*maxBatchSize) for the pair,
+			// and write-backs carry no transaction markers, so a GC batch can be
+			// spread over several memtables.
+			if err := db.ensureRoomForWrite(); err != nil {
+				return y.Wrapf(err, "while writing a value log GC write-back")
+			}
+			keep, shadow, err := db.recheckGCWriteBack(entry)
+			if err != nil {
+				return y.Wrapf(err, "while re-checking a value log GC write-back")
+			}
+			if !keep {
+				// Its value went to the vlog already; that space is simply garbage.
+				continue
+			}
+			if shadow != nil {
+				if err := db.mt.Put(y.KeyWithTs(y.ParseKey(entry.Key), shadow.Version),
+					*shadow); err != nil {
+					return y.Wrapf(err, "while writing to memTable")
+				}
+			}
+		}
 		if entry.skipVlogAndSetThreshold(db.valueThreshold()) {
 			// Will include deletion / tombstone case.
 			err = db.mt.Put(entry.Key,
@@ -1115,6 +1146,8 @@ func buildL0Table(iter y.Iterator, dropPrefixes [][]byte, bopts table.Options) *
 
 // handleMemTableFlush must be run serially.
 func (db *DB) handleMemTableFlush(mt *memTable, dropPrefixes [][]byte) error {
+	// mt's entries are about to move out of the memtables; see memFlushGen.
+	db.memFlushGen.Add(1)
 	bopts := buildTableOptions(db)
 	itr := mt.sl.NewUniIterator(false)
 	builder := buildL0Table(itr, nil, bopts)
@@ -1802,6 +1835,7 @@ func (db *DB) dropAll() (func(), error) {
 	defer db.lock.Unlock()
 
 	// Remove inmemory tables. Calling DecrRef for safety. Not sure if they're absolutely needed.
+	db.memFlushGen.Add(1)
 	db.mt.DecrRef()
 	for _, mt := range db.imm {
 		mt.DecrRef()
