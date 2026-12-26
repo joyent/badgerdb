@@ -455,6 +455,11 @@ func (vlog *valueLog) rewrite(f *logFile) error {
 	vlog.opt.Infof("Processed %d entries in %d loops", len(wb), loops)
 	vlog.opt.Infof("Total entries: %d. Moved: %d", count, moved)
 	vlog.opt.Infof("Removing fid: %d", f.fid)
+	// The entries written back, and whatever made the others garbage, may be only in memory. After a power
+	// loss they'd be gone, and what's left would point to this file.
+	if err := vlog.db.Sync(); err != nil {
+		return err
+	}
 	var deleteFileNow bool
 	// Entries written to LSM. Remove the older file now.
 	{
@@ -583,7 +588,10 @@ type valueLog struct {
 	unsynced int64 // Bytes since the last such sync began. Only write uses it.
 	behind   atomic.Bool
 	behindWG sync.WaitGroup
-	syncErr  atomic.Pointer[error] // The kernel may report a failure only once, so write returns it from then on.
+	// The kernel may report a failed sync to only one caller, so sync does one at a time, and sync and write
+	// return the first failure from then on.
+	syncMu  sync.Mutex
+	syncErr atomic.Pointer[error]
 }
 
 // vlogSyncEvery is how many bytes are written to the value log between background syncs.
@@ -602,10 +610,7 @@ func (vlog *valueLog) syncBehind(written int64) {
 	go func() {
 		defer vlog.behindWG.Done()
 		defer vlog.behind.Store(false)
-		if err := vlog.sync(); err != nil {
-			err = y.Wrap(err, "while syncing the value log")
-			vlog.syncErr.CompareAndSwap(nil, &err)
-		}
+		_ = vlog.sync() // It keeps the error for write.
 	}()
 }
 
@@ -887,6 +892,12 @@ func (vlog *valueLog) sync() error {
 		return nil
 	}
 
+	vlog.syncMu.Lock()
+	defer vlog.syncMu.Unlock()
+	if err := vlog.syncErr.Load(); err != nil {
+		return *err
+	}
+
 	vlog.filesLock.RLock()
 	maxFid := vlog.maxFid
 	curlf := vlog.filesMap[maxFid]
@@ -902,6 +913,10 @@ func (vlog *valueLog) sync() error {
 
 	err := curlf.Sync()
 	curlf.lock.RUnlock()
+	if err != nil {
+		err = y.Wrap(err, "while syncing the value log")
+		vlog.syncErr.Store(&err)
+	}
 	return err
 }
 

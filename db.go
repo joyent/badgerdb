@@ -34,9 +34,10 @@ import (
 )
 
 var (
-	badgerPrefix = []byte("!badger!")       // Prefix for internal keys used by badger.
-	txnKey       = []byte("!badger!txn")    // For indicating end of entries in txn.
-	bannedNsKey  = []byte("!badger!banned") // For storing the banned namespaces.
+	badgerPrefix = []byte("!badger!")        // Prefix for internal keys used by badger.
+	txnKey       = []byte("!badger!txn")     // For indicating end of entries in txn.
+	bannedNsKey  = []byte("!badger!banned")  // For storing the banned namespaces.
+	prevWALKey   = []byte("!badger!prevwal") // In a memtable's WAL only: prevWALEntry.
 )
 
 type closers struct {
@@ -103,6 +104,7 @@ type DB struct {
 
 	// Initialized via openMemTables.
 	nextMemFid int
+	vlogEnd    *valuePointer // Set only while openMemTables runs.
 
 	opt       Options
 	manifest  *manifestFile
@@ -364,10 +366,6 @@ func Open(opt Options) (*DB, error) {
 		go func() {
 			db.flushMemtable(db.closers.memtable) // Need levels controller to be up.
 		}()
-		// Flush them to disk asap.
-		for _, mt := range db.imm {
-			db.flushChan <- mt
-		}
 	}
 	// We do increment nextTxnTs below. So, no need to do it here.
 	db.orc.nextTxnTs = db.MaxVersion()
@@ -375,6 +373,12 @@ func Open(opt Options) (*DB, error) {
 
 	if err = db.vlog.open(db); err != nil {
 		return db, y.Wrapf(err, "During db.vlog.open")
+	}
+	if !opt.ReadOnly {
+		// Flush them to disk asap. That syncs the value log, so it has to be open.
+		for _, mt := range db.imm {
+			db.flushChan <- mt
+		}
 	}
 
 	// Let's advance nextTxnTs to one more than whatever we observed via
@@ -734,12 +738,17 @@ func (db *DB) Sync() error {
 	                    :: of data and then the machine shuts down or the disk failure happens,
 						:: this will result in partial writes. [[This case needs verification]]
 	*/
-	db.lock.RLock()
-	memtableSyncError := db.mt.SyncWAL()
-	db.lock.RUnlock()
 
-	vLogSyncError := db.vlog.sync()
-	return y.CombineErrors(memtableSyncError, vLogSyncError)
+	// The memtables waiting to be flushed are only in their WALs too. The value log's files before the
+	// current one were synced when they were finished, and tables are when they're written.
+	mts, decr := db.getMemTables()
+	defer decr()
+	for _, mt := range mts {
+		if err := mt.SyncWAL(); err != nil {
+			return y.CombineErrors(err, db.vlog.sync())
+		}
+	}
+	return db.vlog.sync()
 }
 
 // getMemtables returns the current memtables and get references.
@@ -1151,6 +1160,12 @@ func (db *DB) handleMemTableFlush(mt *memTable, dropPrefixes [][]byte) error {
 		return nil
 	}
 
+	// The table will be on disk for good and the memtable's WAL gone, so the values it points to have to be
+	// there too.
+	if err := db.vlog.sync(); err != nil {
+		return y.Wrap(err, "while syncing the value log")
+	}
+
 	fileID := db.lc.reserveFileID()
 	var tbl *table.Table
 	var err error
@@ -1181,6 +1196,11 @@ func (db *DB) flushMemtable(lc *z.Closer) {
 
 		for {
 			if err := db.handleMemTableFlush(mt, nil); err != nil {
+				if db.IsClosed() && db.vlog.syncErr.Load() != nil {
+					// It can't succeed any more. Its WAL stays, so the next Open has what's in it.
+					db.opt.Errorf("error flushing memtable to disk: %v, leaving its WAL", err)
+					break
+				}
 				// Encountered error. Retry indefinitely.
 				db.opt.Errorf("error flushing memtable to disk: %v, retrying", err)
 				time.Sleep(time.Second)

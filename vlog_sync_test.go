@@ -45,9 +45,9 @@ func TestValueLogIsSyncedInTheBackground(t *testing.T) {
 // The kernel reports a failed write once. If the background sync gets it, writes have to fail from then on, as they
 // would have if the sync of a full file had got it.
 func TestWritesFailAfterAFailedBackgroundSync(t *testing.T) {
-	db, err := Open(getTestOptions(t.TempDir()))
+	dir := t.TempDir()
+	db, err := Open(getTestOptions(dir))
 	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
 	set := func() error {
 		return db.Update(func(txn *Txn) error { return txn.Set([]byte("key"), []byte("value")) })
 	}
@@ -56,5 +56,16 @@ func TestWritesFailAfterAFailedBackgroundSync(t *testing.T) {
 	db.vlog.syncErr.Store(&broken)
 	for range 2 {
 		require.ErrorIs(t, set(), broken)
+		// A memtable's flush relies on this one before it deletes the WAL.
+		require.ErrorIs(t, db.Sync(), broken)
 	}
+	// Closing doesn't wait for a flush that can't succeed, and loses nothing.
+	_ = db.Close()
+	db, err = Open(getTestOptions(dir))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	require.NoError(t, db.View(func(txn *Txn) error {
+		_, err := txn.Get([]byte("key"))
+		return err
+	}))
 }

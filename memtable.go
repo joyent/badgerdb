@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,61 @@ type memTable struct {
 	maxVersion uint64
 	opt        Options
 	buf        *bytes.Buffer
+
+	fid int
+	// For a memtable read back from its WAL: where the WAL ends, and which WAL came before it and where
+	// that ended. prevEnd is 0 if it was the first of its DB.Open.
+	walEnd           uint32
+	prevFid, prevEnd uint32
+}
+
+// prevWALEntry is a WAL's first entry, which says where the one before it ends.
+func prevWALEntry(prev *memTable) *Entry {
+	value := binary.BigEndian.AppendUint32(nil, uint32(prev.fid))
+	return &Entry{Key: y.KeyWithTs(prevWALKey, 0), Value: binary.BigEndian.AppendUint32(value, prev.wal.writeAt)}
+}
+
+// findVlogEnd returns the end of the value log: its last file, and the offset after the last value in it that's
+// whole. It syncs the file, so what the WALs are found to point to is there to stay.
+func (db *DB) findVlogEnd() (*valuePointer, error) {
+	if db.opt.InMemory {
+		return nil, nil
+	}
+	files, err := os.ReadDir(db.opt.ValueDir)
+	if err != nil {
+		return nil, errFile(err, db.opt.ValueDir, "Unable to open log dir.")
+	}
+	end := &valuePointer{}
+	for _, file := range files {
+		name, ok := strings.CutSuffix(file.Name(), ".vlog")
+		if !ok {
+			continue
+		}
+		fid, err := strconv.ParseUint(name, 10, 32)
+		if err != nil {
+			return nil, errFile(err, file.Name(), "Unable to parse log id.")
+		}
+		end.Fid = max(end.Fid, uint32(fid))
+	}
+	if end.Fid == 0 {
+		return end, nil
+	}
+	lf := &logFile{fid: end.Fid, path: vlogFilePath(db.opt.ValueDir, end.Fid), registry: db.registry, opt: db.opt}
+	flags := os.O_RDWR
+	if db.opt.ReadOnly {
+		flags = os.O_RDONLY
+	}
+	if err := lf.open(lf.path, flags, 2*db.opt.ValueLogFileSize); err != nil {
+		return nil, y.Wrapf(err, "Open existing file: %q", lf.path)
+	}
+	end.Offset, err = lf.iterate(true, vlogHeaderSize, func(Entry, valuePointer) error { return nil })
+	if err == nil && !db.opt.ReadOnly {
+		err = lf.Sync()
+	}
+	if cerr := lf.Close(-1); err == nil {
+		err = cerr
+	}
+	return end, err
 }
 
 func (db *DB) openMemTables(opt Options) error {
@@ -67,6 +123,14 @@ func (db *DB) openMemTables(opt Options) error {
 	sort.Slice(fids, func(i, j int) bool {
 		return fids[i] < fids[j]
 	})
+	if len(fids) > 0 {
+		if db.vlogEnd, err = db.findVlogEnd(); err != nil {
+			return y.Wrapf(err, "while finding the end of the value log")
+		}
+		defer func() { db.vlogEnd = nil }()
+	}
+	var prev *memTable
+	var gap bool
 	for _, fid := range fids {
 		flags := os.O_RDWR
 		if db.opt.ReadOnly {
@@ -75,6 +139,18 @@ func (db *DB) openMemTables(opt Options) error {
 		mt, err := db.openMemTable(fid, flags)
 		if err != nil {
 			return y.Wrapf(err, "while opening fid: %d", fid)
+		}
+		// Without SyncWrites, a power loss can take the end of one WAL and leave a later one. What
+		// comes after the gap has to go, or the DB would have writes without those before them.
+		gap = gap || prev != nil && int(mt.prevFid) == prev.fid && prev.walEnd < mt.prevEnd
+		prev = mt
+		if gap {
+			if db.opt.ReadOnly {
+				return y.Wrapf(ErrTruncateNeeded, "the WAL before %s is cut short", mt.wal.path)
+			}
+			db.opt.Warningf("Dropping %s: the end of a WAL before it is missing", mt.wal.path)
+			mt.DecrRef()
+			continue
 		}
 		// If this memtable is empty we don't need to add it. This is a
 		// memtable that was completely truncated.
@@ -98,6 +174,7 @@ func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 	filepath := db.mtFilePath(fid)
 	s := skl.NewSkiplist(arenaSize(db.opt))
 	mt := &memTable{
+		fid: fid,
 		sl:  s,
 		opt: db.opt,
 		buf: &bytes.Buffer{},
@@ -113,6 +190,17 @@ func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 		registry: db.registry,
 		writeAt:  vlogHeaderSize,
 		opt:      db.opt,
+	}
+	if end := db.vlogEnd; end != nil {
+		// A pointer past the end of the value log is to a value that a power loss took.
+		mt.wal.keep = func(e *Entry) bool {
+			if e.meta&bitValuePointer == 0 || len(e.Value) < int(vptrSize) {
+				return true
+			}
+			var vp valuePointer
+			vp.Decode(e.Value)
+			return vp.Fid < end.Fid || vp.Fid == end.Fid && vp.Offset+vp.Len <= end.Offset
+		}
 	}
 	lerr := mt.wal.open(filepath, flags, 2*db.opt.MemTableSize)
 	if lerr != z.NewFile && lerr != nil {
@@ -138,6 +226,12 @@ func (db *DB) newMemTable() (*memTable, error) {
 	mt, err := db.openMemTable(db.nextMemFid, os.O_CREATE|os.O_RDWR)
 	if err == z.NewFile {
 		db.nextMemFid++
+		if db.mt != nil && db.mt.wal != nil && mt.wal != nil {
+			// Where the WAL before this one ends, for openMemTables to see if it's whole.
+			if err := mt.wal.writeEntry(mt.buf, prevWALEntry(db.mt), mt.opt); err != nil {
+				return nil, y.Wrapf(err, "newMemTable")
+			}
+		}
 		return mt, nil
 	}
 
@@ -206,6 +300,7 @@ func (mt *memTable) UpdateSkipList() error {
 	if err != nil {
 		return y.Wrapf(err, "while iterating wal: %s", mt.wal.Fd.Name())
 	}
+	mt.walEnd = endOff
 	if endOff < mt.wal.size.Load() && mt.opt.ReadOnly {
 		return y.Wrapf(ErrTruncateNeeded, "end offset: %d < size: %d", endOff, mt.wal.size.Load())
 	}
@@ -229,6 +324,11 @@ func (mt *memTable) replayFunction(opt Options) func(Entry, valuePointer) error 
 			opt.Debugf("First key=%q\n", e.Key)
 		}
 		first = false
+		if bytes.Equal(y.ParseKey(e.Key), prevWALKey) && len(e.Value) == 8 {
+			mt.prevFid = binary.BigEndian.Uint32(e.Value)
+			mt.prevEnd = binary.BigEndian.Uint32(e.Value[4:])
+			return nil
+		}
 		if ts := y.ParseTs(e.Key); ts > mt.maxVersion {
 			mt.maxVersion = ts
 		}
@@ -261,7 +361,9 @@ type logFile struct {
 	baseIV   []byte
 	registry *KeyRegistry
 	writeAt  uint32
-	opt      Options
+	// keep, if set, ends iterate at the first transaction with an entry it refuses.
+	keep func(e *Entry) bool
+	opt  Options
 }
 
 func (lf *logFile) Truncate(end int64) error {
@@ -494,6 +596,9 @@ loop:
 			if err != nil || lastCommit != txnTs {
 				break loop
 			}
+			if lf.keep != nil && slices.ContainsFunc(entries, func(e *Entry) bool { return !lf.keep(e) }) {
+				break loop
+			}
 			// Got the end of txn. Now we can store them.
 			lastCommit = 0
 			validEndOffset = read.recordOffset
@@ -514,6 +619,9 @@ loop:
 			if lastCommit != 0 {
 				// This is most likely an entry which was moved as part of GC.
 				// We shouldn't get this entry in the middle of a transaction.
+				break loop
+			}
+			if lf.keep != nil && !lf.keep(e) {
 				break loop
 			}
 			validEndOffset = read.recordOffset

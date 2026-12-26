@@ -847,12 +847,14 @@ func TestPenultimateMemCorruption(t *testing.T) {
 	db1, err := Open(opt)
 	require.NoError(t, err)
 	h.db = db1
-	// Only 2 should be gone because it is at the end of 0001.mem (first memfile).
+	// 2 should be gone because it is at the end of 0001.mem (first memfile), and so should what was
+	// written after it (upstream Badger keeps that).
 	h.readRange(0, 1)
-	h.readRange(3, 7)
 	err = db1.View(func(txn *Txn) error {
-		_, err := txn.Get(h.key(2)) // Verify that 2 is gone.
-		require.Equal(t, ErrKeyNotFound, err)
+		for i := 2; i <= 7; i++ {
+			_, err := txn.Get(h.key(i))
+			require.Equal(t, ErrKeyNotFound, err)
+		}
 		return nil
 	})
 	require.NoError(t, err)
