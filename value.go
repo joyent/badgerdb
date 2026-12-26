@@ -578,6 +578,35 @@ type valueLog struct {
 
 	garbageCh    chan struct{}
 	discardStats *discardStats
+
+	// Without SyncWrites, the file being written is synced in the background as it grows (syncBehind).
+	unsynced int64 // Bytes since the last such sync began. Only write uses it.
+	behind   atomic.Bool
+	behindWG sync.WaitGroup
+	syncErr  atomic.Pointer[error] // The kernel may report a failure only once, so write returns it from then on.
+}
+
+// vlogSyncEvery is how many bytes are written to the value log between background syncs.
+const vlogSyncEvery = 4 << 20
+
+// syncBehind syncs the value log in the background once enough was written since it last did. A file that's full
+// is synced whole before the next one is started (doneWriting truncates it, and MmapFile.Truncate syncs), and
+// writes wait for that: with all of the file still to write, for hundreds of ms on a slow disk.
+func (vlog *valueLog) syncBehind(written int64) {
+	vlog.unsynced += written
+	if vlog.opt.SyncWrites || vlog.unsynced < vlogSyncEvery || !vlog.behind.CompareAndSwap(false, true) {
+		return
+	}
+	vlog.unsynced = 0
+	vlog.behindWG.Add(1)
+	go func() {
+		defer vlog.behindWG.Done()
+		defer vlog.behind.Store(false)
+		if err := vlog.sync(); err != nil {
+			err = y.Wrap(err, "while syncing the value log")
+			vlog.syncErr.CompareAndSwap(nil, &err)
+		}
+	}()
 }
 
 func vlogFilePath(dirPath string, fid uint32) string {
@@ -754,6 +783,7 @@ func (vlog *valueLog) Close() error {
 		return nil
 	}
 
+	vlog.behindWG.Wait() // It needs the files' locks, which are never released below.
 	vlog.opt.Debugf("Stopping garbage collection of values.")
 	var err error
 	for id, lf := range vlog.filesMap {
@@ -924,6 +954,9 @@ func (vlog *valueLog) write(reqs []*request) error {
 	if err := vlog.validateWrites(reqs); err != nil {
 		return y.Wrapf(err, "while validating writes")
 	}
+	if err := vlog.syncErr.Load(); err != nil {
+		return *err
+	}
 
 	vlog.filesLock.RLock()
 	maxFid := vlog.maxFid
@@ -1021,6 +1054,7 @@ func (vlog *valueLog) write(reqs []*request) error {
 		}
 		y.NumWritesVlogAdd(vlog.opt.MetricsEnabled, int64(written))
 		y.NumBytesWrittenVlogAdd(vlog.opt.MetricsEnabled, int64(bytesWritten))
+		vlog.syncBehind(int64(bytesWritten))
 
 		vlog.numEntriesWritten += uint32(written)
 		vlog.db.threshold.update(valueSizes)
