@@ -476,6 +476,9 @@ func (lf *logFile) encryptionEnabled() bool {
 	return lf.dataKey != nil
 }
 
+// readAroundSize is a power of two, and what Linux reads around a page fault by default.
+const readAroundSize = 128 << 10
+
 // Acquire lock on mmap/file if you are calling this
 func (lf *logFile) read(p valuePointer) (buf []byte, err error) {
 	offset := p.Offset
@@ -492,7 +495,12 @@ func (lf *logFile) read(p valuePointer) (buf []byte, err error) {
 		int64(offset+valsz) > int64(lfsz) {
 		err = y.ErrEOF
 	} else {
-		buf = lf.Data[offset : offset+valsz]
+		// Not a slice of the memory map: if it's not in the page cache, touching it is a page fault, and
+		// Go can't give the processor of a goroutine in one to another. As many slow reads as there are
+		// processors would stop the whole process. In a system call it can.
+		readAround(lf.Fd, int64(offset))
+		buf = make([]byte, valsz)
+		_, err = lf.Fd.ReadAt(buf, int64(offset))
 	}
 	return buf, err
 }
