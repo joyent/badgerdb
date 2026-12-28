@@ -8,6 +8,7 @@ package badger
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -68,4 +69,36 @@ func TestWritesFailAfterAFailedBackgroundSync(t *testing.T) {
 		_, err := txn.Get([]byte("key"))
 		return err
 	}))
+}
+
+// OnValueLogSync hears of every sync of the value log, and of its end.
+func TestOnValueLogSync(t *testing.T) {
+	var started, ended atomic.Int64
+	opt := getTestOptions("").WithValueThreshold(32).WithValueLogFileSize(16 << 20).
+		WithOnValueLogSync(func() func() {
+			started.Add(1)
+			return func() { ended.Add(1) }
+		})
+	runBadgerTest(t, &opt, func(t *testing.T, db *DB) {
+		before := started.Load()
+		require.NoError(t, db.vlog.sync())
+		require.Equal(t, before+1, started.Load())
+		require.Equal(t, started.Load(), ended.Load())
+
+		value := make([]byte, 1<<20)
+		for i := range 2 * vlogSyncEvery >> 20 {
+			txnSet(t, db, []byte(fmt.Sprintf("key%d", i)), value, 0)
+		}
+		db.vlog.behindWG.Wait()
+		require.Greater(t, started.Load(), before+1, "the background syncs aren't reported")
+
+		// A full file's.
+		syncs, files := started.Load(), db.vlog.maxFid
+		for i := 0; db.vlog.maxFid == files; i++ {
+			txnSet(t, db, []byte(fmt.Sprintf("more%d", i)), value, 0)
+		}
+		db.vlog.behindWG.Wait()
+		require.Greater(t, started.Load(), syncs)
+		require.Equal(t, started.Load(), ended.Load())
+	})
 }

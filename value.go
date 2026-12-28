@@ -614,6 +614,14 @@ func (vlog *valueLog) syncBehind(written int64) {
 	}()
 }
 
+// syncStarts tells Options.OnValueLogSync that a sync starts. The caller calls what it returns when it ends.
+func (vlog *valueLog) syncStarts() (done func()) {
+	if vlog.opt.OnValueLogSync == nil || vlog.opt.SyncWrites {
+		return func() {}
+	}
+	return vlog.opt.OnValueLogSync()
+}
+
 func vlogFilePath(dirPath string, fid uint32) string {
 	return fmt.Sprintf("%s%s%06d.vlog", dirPath, string(os.PathSeparator), fid)
 }
@@ -911,7 +919,9 @@ func (vlog *valueLog) sync() error {
 	curlf.lock.RLock()
 	vlog.filesLock.RUnlock()
 
+	done := vlog.syncStarts()
 	err := curlf.Sync()
+	done()
 	curlf.lock.RUnlock()
 	if err != nil {
 		err = y.Wrap(err, "while syncing the value log")
@@ -1011,7 +1021,10 @@ func (vlog *valueLog) write(reqs []*request) error {
 	toDisk := func() error {
 		if vlog.woffset() > uint32(vlog.opt.ValueLogFileSize) ||
 			vlog.numEntriesWritten > vlog.opt.ValueLogMaxEntries {
-			if err := curlf.doneWriting(vlog.woffset()); err != nil {
+			done := vlog.syncStarts() // Cutting off the file's unused end syncs it.
+			err := curlf.doneWriting(vlog.woffset())
+			done()
+			if err != nil {
 				return err
 			}
 

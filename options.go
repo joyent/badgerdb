@@ -47,6 +47,8 @@ type Options struct {
 	MetricsEnabled    bool
 	// Sets the Stream.numGo field
 	NumGoroutines int
+	// OnValueLogSync is documented on WithOnValueLogSync.
+	OnValueLogSync func() (done func())
 
 	// Fine tuning options.
 
@@ -378,6 +380,19 @@ func (opt Options) WithValueDir(val string) Options {
 // The default value of SyncWrites is false.
 func (opt Options) WithSyncWrites(val bool) Options {
 	opt.SyncWrites = val
+	return opt
+}
+
+// WithOnValueLogSync returns a new Options value with OnValueLogSync set to the given value.
+//
+// Without SyncWrites, fn is called as a sync of the value log starts, and what it returns as that
+// sync ends, whether it worked or not: to time the syncs, and to know when one is running. That's the
+// syncs in the background, those before a memtable is flushed, and a full file's last. Both are called
+// from several goroutines, and one with value log locks held, so they mustn't block or use the DB.
+//
+// The default value of OnValueLogSync is nil: nothing is called.
+func (opt Options) WithOnValueLogSync(fn func() (done func())) Options {
+	opt.OnValueLogSync = fn
 	return opt
 }
 
